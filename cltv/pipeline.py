@@ -1,0 +1,215 @@
+# =============================================================================
+# Pipeline da base CLTV (por parceiro)
+#   - sql/staging.sql (DIM + FATO mensal, sem filtro de vigência, carga por ano)
+#   - leitura via connectorx em Arrow (sem passar por pandas)
+#   - transformação em cltv_v2_transform.transform_chunk
+#   - consolidação em streaming (sink_csv), sem carregar tudo na RAM
+# Mantém: CSV por parceiro e CSV mestre com os mesmos nomes de antes.
+# =============================================================================
+import os
+import time
+import shutil
+import datetime
+import traceback
+import json
+
+import polars as pl
+import connectorx as cx
+import pyodbc
+from dateutil.relativedelta import relativedelta
+
+from cltv.transform import transform_chunk
+
+# --- Configuração -----------------------------------------------------------
+# Tudo que é sensível (conexões, caminhos, bancos, parceiros) vem do config.json
+# (fora do git) ou de variáveis de ambiente. Veja config.example.json.
+CONFIG_PATH = os.environ.get("CLTV_CONFIG", "config.json")
+with open(CONFIG_PATH, encoding="utf-8") as _f:
+    CFG = json.load(_f)
+
+CONN_STR_PYODBC = os.environ.get("CLTV_CONN_PYODBC", CFG["conexoes"]["pyodbc"])
+CONN_STR_CX = os.environ.get("CLTV_CONN_CX", CFG["conexoes"]["connectorx"])
+CONN_STR_CX_CLAIMS = os.environ.get("CLTV_CONN_CX_CLAIMS", CFG["conexoes"]["connectorx_claims"])
+BASE_OUTPUT = os.environ.get("CLTV_OUTPUT_DIR", CFG["output_dir"])
+OUTPUT_DIR_DATA = os.path.join(BASE_OUTPUT, "DATA_FINAL")
+OUTPUT_DIR_CANCELS = os.path.join(BASE_OUTPUT, "HISTORICO_CANCELS")
+
+STAGING_SQL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sql", "staging.sql")
+
+# Limites de linhas expandidas estimadas por parceiro (calibrar com o log real)
+LIMITE_ANUAL = CFG.get("limites", {}).get("anual", 15_000_000)
+LIMITE_MENSAL = CFG.get("limites", {}).get("mensal", 60_000_000)
+DEDUP_POR_PRODUTO = set(CFG.get("parceiros_dedup_por_produto", []))
+TABELA_DIM_PRODUTO = CFG.get("tabela_dim_produto", "TB_DIM_PROD_ATUARIAL")
+
+
+def read_sql(conn_str, query):
+    """connectorx -> Arrow -> Polars (sem a cópia intermediária em pandas)."""
+    return pl.from_arrow(cx.read_sql(conn_str, query, return_type="arrow"))
+
+
+# --- 1. Staging ----------------------------------------------------------------
+def table_temp(PARCEIRO, max_retries=3, retry_delay=60):
+    script = open(STAGING_SQL, encoding="utf-8").read()
+    for marcador, valor in CFG["bancos"].items():
+        script = script.replace("{" + marcador + "}", valor)
+    for attempt in range(1, max_retries + 1):
+        conn = None
+        try:
+            print(f"\n[INFO] Staging {PARCEIRO} (tentativa {attempt}/{max_retries})...")
+            # autocommit=True: cada INSERT anual faz commit e o log não acumula a carga inteira
+            conn = pyodbc.connect(CONN_STR_PYODBC, autocommit=True)
+            cursor = conn.cursor()
+            cursor.execute(script, (PARCEIRO, PARCEIRO))
+            while cursor.nextset():   # consome todos os resultados do lote
+                pass
+            print(f"[SUCCESS] Staging concluído para {PARCEIRO}.")
+            return
+        except Exception as e:
+            if attempt < max_retries:
+                print(f"[WARNING] Erro ({e}). Nova tentativa em {retry_delay}s...")
+                time.sleep(retry_delay)
+            else:
+                raise
+        finally:
+            if conn:
+                conn.close()
+
+
+def analyze_complexity():
+    """Estima as linhas que a expansão vai gerar (certificado × meses até o evento),
+    e não as linhas da tabela SQL, que é o que de fato consome memória."""
+    q = """
+    SELECT
+      MIN(CertificadoDataAssinatura) AS min_date,
+      SUM(CAST(
+          ( (fim / 10000) * 12 + (fim / 100) % 100 )
+        - ( (CertificadoDataAssinatura / 10000) * 12 + (CertificadoDataAssinatura / 100) % 100 ) + 1
+        AS BIGINT)) AS linhas_estimadas
+    FROM (
+      SELECT CertificadoDataAssinatura,
+             CASE WHEN ISNULL(CertificadoDataCancelamento, CertificadoVigenciaFim) < hoje
+                  THEN ISNULL(CertificadoDataCancelamento, CertificadoVigenciaFim) ELSE hoje END AS fim
+      FROM TEMP_CLTV_DIM
+      CROSS JOIN (SELECT CAST(CONVERT(char(8), GETDATE(), 112) AS INT) AS hoje) h
+      WHERE CertificadoDataAssinatura > 19000101
+    ) x
+    """
+    row = read_sql(CONN_STR_CX, q).row(0)
+    min_date = str(row[0]) if row[0] else "20150101"
+    linhas = int(row[1] or 0)
+    if linhas > LIMITE_MENSAL:
+        modo = "HIGH"
+    elif linhas > LIMITE_ANUAL:
+        modo = "MEDIUM"
+    else:
+        modo = "LOW"
+    print(f"[INFO] Linhas expandidas estimadas: {linhas:,} -> {modo} | início {min_date}")
+    return modo, min_date
+
+
+# --- 2. Carga + transformação de um chunk --------------------------------------
+def process_chunk(PARCEIRO, ini, fim):
+    dim = read_sql(CONN_STR_CX, f"""
+        SELECT * FROM TEMP_CLTV_DIM WHERE CertificadoDataAssinatura BETWEEN {ini} AND {fim}""")
+    if dim.is_empty():
+        return pl.DataFrame(), pl.DataFrame()
+    fato = read_sql(CONN_STR_CX, f"""
+        SELECT F.* FROM TEMP_CLTV_FATO F
+        WHERE F.CertificadoSID IN (SELECT CertificadoSID FROM TEMP_CLTV_DIM
+                                   WHERE CertificadoDataAssinatura BETWEEN {ini} AND {fim})""")
+    df_sin = read_sql(CONN_STR_CX_CLAIMS, f"""
+        SELECT ContratoVenda, CertificadoName, ProdutoAtuarialDescricao,
+               DataInsercaoSinistro, SinistroEventoValor
+        FROM TEMP_CLAIMS WHERE CertificadoDataAssinatura BETWEEN {ini} AND {fim}""")
+
+    df = (dim.join(fato, on="CertificadoSID", how="left")
+             .with_columns((pl.col("AnoMes") * 100 + 1).alias("DataCompetencia"))
+             .drop(["AnoMes", "CertificadoSID"]))
+    del dim, fato
+    return transform_chunk(df, df_sin, dedup_por_produto=PARCEIRO in DEDUP_POR_PRODUTO)
+
+
+# --- 3. Orquestrador ------------------------------------------------------------
+def _periodos(modo, start_dt):
+    hoje = datetime.datetime.now()
+    if modo == "LOW":
+        yield "total", start_dt.strftime("%Y%m%d"), "20991231"
+        return
+    passo = relativedelta(months=1) if modo == "HIGH" else relativedelta(years=1)
+    fmt = "%Y%m" if modo == "HIGH" else "%Y"
+    cur = start_dt.replace(day=1)
+    while cur <= hoje:
+        nxt = cur + passo
+        yield cur.strftime(fmt), cur.strftime("%Y%m%d"), (nxt - datetime.timedelta(days=1)).strftime("%Y%m%d")
+        cur = nxt
+
+
+def run_smart_batch(PARCEIRO):
+    print(f"\n{'=' * 60}\n[START] PROCESSANDO PARCEIRO: {PARCEIRO}\n{'=' * 60}")
+    temp_folder = os.path.join(os.path.curdir, f"temp_{PARCEIRO}")
+    os.makedirs(temp_folder, exist_ok=True)
+    try:
+        table_temp(PARCEIRO)
+        modo, min_date = analyze_complexity()
+        start_dt = datetime.datetime.strptime(min_date, "%Y%m%d")
+
+        for tag, s_ini, s_fim in _periodos(modo, start_dt):
+            print(f"  -> Chunk {s_ini} a {s_fim}...", end=" ", flush=True)
+            dg, df_c = process_chunk(PARCEIRO, s_ini, s_fim)   # erro de carga agora interrompe
+            if dg.is_empty():
+                print("VAZIO")
+                continue
+            dg.write_parquet(os.path.join(temp_folder, f"dg_{tag}.parquet"))
+            if not df_c.is_empty():
+                df_c.write_parquet(os.path.join(temp_folder, f"cancels_{tag}.parquet"))
+            print(f"OK ({dg.height} linhas)")
+
+        # 4. Consolidação em streaming
+        dg_files = os.path.join(temp_folder, "dg_*.parquet")
+        if any(f.startswith("dg_") for f in os.listdir(temp_folder)):
+            final_csv_path = os.path.join(OUTPUT_DIR_DATA, f"CLTV_Base_{PARCEIRO}.csv")
+            pl.scan_parquet(dg_files).sink_csv(final_csv_path)
+            print(f"[SUCCESS] ARQUIVO PRINCIPAL SALVO EM: {final_csv_path}")
+        if any(f.startswith("cancels_") for f in os.listdir(temp_folder)):
+            cancel_csv_path = os.path.join(OUTPUT_DIR_CANCELS, f"HISTORICO_CANCELS_{PARCEIRO}.csv")
+            pl.scan_parquet(os.path.join(temp_folder, "cancels_*.parquet")).sink_csv(cancel_csv_path)
+            print(f"[SUCCESS] HISTÓRICO DE CANCELAMENTOS SALVO EM: {cancel_csv_path}")
+    except Exception:
+        print(f"\n[FALHA CRÍTICA] {PARCEIRO}\n{traceback.format_exc()}")
+    finally:
+        shutil.rmtree(temp_folder, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    start_script = datetime.datetime.now()
+    print(f"INICIANDO EXECUÇÃO TOTAL - {start_script:%d/%m/%Y %H:%M:%S}")
+
+    os.makedirs(OUTPUT_DIR_DATA, exist_ok=True)
+    os.makedirs(OUTPUT_DIR_CANCELS, exist_ok=True)
+    parceiros_lista = CFG["parceiros"]
+    for p in parceiros_lista:
+        run_smart_batch(p)
+
+    print(f"\n{'=' * 60}\n[MASTER] Consolidando todos os parceiros...\n{'=' * 60}")
+    try:
+        files = [os.path.join(OUTPUT_DIR_DATA, f) for f in os.listdir(OUTPUT_DIR_DATA)
+                 if f.startswith("CLTV_Base_") and f.endswith(".csv")]
+        if files:
+            df_prod = read_sql(CONN_STR_CX, f"SELECT * FROM {TABELA_DIM_PRODUTO}").lazy()
+            master = os.path.join(OUTPUT_DIR_DATA, "TOTAL_CLTV_GERAL.csv")
+            (pl.scan_csv(files).join(df_prod, on="ProdutoAtuarialDescricao", how="left")
+               .sink_csv(master))
+            print(f"[SUCCESS] ARQUIVO MESTRE CLTV SALVO EM: {master}")
+        files = [os.path.join(OUTPUT_DIR_CANCELS, f) for f in os.listdir(OUTPUT_DIR_CANCELS)
+                 if f.startswith("HISTORICO_CANCELS_") and f.endswith(".csv")
+                 and f != "TOTAL_HISTORICO_CANCELS.csv"]
+        if files:
+            master = os.path.join(OUTPUT_DIR_CANCELS, "TOTAL_HISTORICO_CANCELS.csv")
+            pl.scan_csv(files).sink_csv(master)
+            print(f"[SUCCESS] ARQUIVO MESTRE DE CANCELAMENTOS SALVO EM: {master}")
+    except Exception:
+        print(f"[ERROR] Falha na consolidação master:\n{traceback.format_exc()}")
+
+    end_script = datetime.datetime.now()
+    print(f"\nPROCESSO FINALIZADO EM: {end_script:%d/%m/%Y %H:%M:%S} | Duração: {end_script - start_script}")

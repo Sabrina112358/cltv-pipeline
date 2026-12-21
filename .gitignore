@@ -1,0 +1,13 @@
+# configuração local (conexões, caminhos, parceiros)
+config.json
+.env
+# saídas e temporários
+temp_*/
+DATA_FINAL/
+HISTORICO_CANCELS/
+*.csv
+*.parquet
+*.xlsx
+__pycache__/
+*.pyc
+.venv/

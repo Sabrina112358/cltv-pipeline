@@ -1,0 +1,5 @@
+polars>=1.0
+connectorx>=0.3.3
+pyarrow
+pyodbc
+python-dateutil

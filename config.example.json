@@ -1,0 +1,16 @@
+{
+  "conexoes": {
+    "pyodbc": "DRIVER={ODBC Driver 17 for SQL Server};SERVER=<servidor>;DATABASE=<banco>;Trusted_Connection=yes;",
+    "connectorx": "mssql://<servidor>/<banco>?trusted_connection=true",
+    "connectorx_claims": "mssql://<servidor>/<banco>?trusted_connection=true"
+  },
+  "output_dir": "<pasta de saída>",
+  "bancos": {
+    "DB_ORIGEM": "<banco de origem dos certificados>",
+    "DB_ATUARIAL": "<banco atuarial>"
+  },
+  "tabela_dim_produto": "TB_DIM_PROD_ATUARIAL",
+  "parceiros": ["PARCEIRO_A", "PARCEIRO_B"],
+  "parceiros_dedup_por_produto": ["PARCEIRO_B"],
+  "limites": { "anual": 15000000, "mensal": 60000000 }
+}

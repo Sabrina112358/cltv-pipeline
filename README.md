@@ -8,7 +8,7 @@ transformação em Polars e saída em CSV (por parceiro e consolidada).
 | Caminho | O que faz |
 | --- | --- |
 | `sql/staging.sql` | Cria `TEMP_CLTV_DIM` (1 linha por certificado), `TEMP_CLTV_FATO` (certificado × mês, valores somados) e `TEMP_CLAIMS` |
-| `cltv/pipeline.py` | Orquestra: staging, escolha do tamanho do lote, transformação por lote e consolidação em streaming |
+| `cltv/pipeline.py` | Orquestra: staging, escolha do tamanho do lote, transformação por lote, de-para de produto por parceiro e consolidação em streaming |
 | `cltv/transform.py` | Regras de negócio: flags, classificação de cancelamento, pricing e agregação final (`dg`) |
 | `tests/` | Teste de equivalência com dados sintéticos contra a versão anterior (`reference_original.py`) |
 

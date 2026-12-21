@@ -145,7 +145,17 @@ def _periodos(modo, start_dt):
         cur = nxt
 
 
-def run_smart_batch(PARCEIRO):
+def carregar_depara_produto():
+    """De-para de produto (ex.: TipoProduto). Lido uma vez e aplicado em cada parceiro."""
+    df_prod = read_sql(CONN_STR_CX, f"SELECT * FROM {TABELA_DIM_PRODUTO}")
+    dup = df_prod.group_by("ProdutoAtuarialDescricao").len().filter(pl.col("len") > 1)
+    if dup.height:
+        # um produto repetido no de-para duplicaria linhas (e contagens) no CSV
+        raise ValueError(f"De-para com produto repetido: {dup['ProdutoAtuarialDescricao'].to_list()[:10]}")
+    return df_prod
+
+
+def run_smart_batch(PARCEIRO, df_prod):
     print(f"\n{'=' * 60}\n[START] PROCESSANDO PARCEIRO: {PARCEIRO}\n{'=' * 60}")
     temp_folder = os.path.join(os.path.curdir, f"temp_{PARCEIRO}")
     os.makedirs(temp_folder, exist_ok=True)
@@ -169,7 +179,10 @@ def run_smart_batch(PARCEIRO):
         dg_files = os.path.join(temp_folder, "dg_*.parquet")
         if any(f.startswith("dg_") for f in os.listdir(temp_folder)):
             final_csv_path = os.path.join(OUTPUT_DIR_DATA, f"CLTV_Base_{PARCEIRO}.csv")
-            pl.scan_parquet(dg_files).sink_csv(final_csv_path)
+            # de-para de produto aplicado aqui, por parceiro
+            (pl.scan_parquet(dg_files)
+               .join(df_prod.lazy(), on="ProdutoAtuarialDescricao", how="left")
+               .sink_csv(final_csv_path))
             print(f"[SUCCESS] ARQUIVO PRINCIPAL SALVO EM: {final_csv_path}")
         if any(f.startswith("cancels_") for f in os.listdir(temp_folder)):
             cancel_csv_path = os.path.join(OUTPUT_DIR_CANCELS, f"HISTORICO_CANCELS_{PARCEIRO}.csv")
@@ -188,18 +201,18 @@ if __name__ == "__main__":
     os.makedirs(OUTPUT_DIR_DATA, exist_ok=True)
     os.makedirs(OUTPUT_DIR_CANCELS, exist_ok=True)
     parceiros_lista = CFG["parceiros"]
+    df_prod = carregar_depara_produto()
     for p in parceiros_lista:
-        run_smart_batch(p)
+        run_smart_batch(p, df_prod)
 
     print(f"\n{'=' * 60}\n[MASTER] Consolidando todos os parceiros...\n{'=' * 60}")
     try:
         files = [os.path.join(OUTPUT_DIR_DATA, f) for f in os.listdir(OUTPUT_DIR_DATA)
                  if f.startswith("CLTV_Base_") and f.endswith(".csv")]
         if files:
-            df_prod = read_sql(CONN_STR_CX, f"SELECT * FROM {TABELA_DIM_PRODUTO}").lazy()
             master = os.path.join(OUTPUT_DIR_DATA, "TOTAL_CLTV_GERAL.csv")
-            (pl.scan_csv(files).join(df_prod, on="ProdutoAtuarialDescricao", how="left")
-               .sink_csv(master))
+            # os arquivos por parceiro já trazem o de-para de produto: aqui só empilha
+            pl.scan_csv(files).sink_csv(master)
             print(f"[SUCCESS] ARQUIVO MESTRE CLTV SALVO EM: {master}")
         files = [os.path.join(OUTPUT_DIR_CANCELS, f) for f in os.listdir(OUTPUT_DIR_CANCELS)
                  if f.startswith("HISTORICO_CANCELS_") and f.endswith(".csv")

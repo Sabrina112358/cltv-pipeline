@@ -6,10 +6,14 @@
    A FATO é carregada em lotes por ano de assinatura (cada INSERT faz commit
    sozinho quando a conexão usa autocommit=True).
    Marcadores {DB_ORIGEM} e {DB_ATUARIAL} são substituídos pelo config.json.
-   Parâmetros "?": nome do parceiro (2 vezes).
+   Parâmetros (6, na ordem): parceiro, assinatura inicial, assinatura final (AAAAMMDD),
+   repetidos para os sinistros. A janela de assinatura permite carregar um ano
+   por vez em parceiros grandes, para o banco de apoio não ficar sem espaço.
    ============================================================================= */
 SET NOCOUNT ON;
 
+-- TEMP_CLTV é a tabela da versão anterior; se ainda existir, só ocupa espaço
+IF OBJECT_ID('TEMP_CLTV', 'U')      IS NOT NULL DROP TABLE TEMP_CLTV;
 IF OBJECT_ID('TEMP_CLTV_DIM', 'U')  IS NOT NULL DROP TABLE TEMP_CLTV_DIM;
 IF OBJECT_ID('TEMP_CLTV_FATO', 'U') IS NOT NULL DROP TABLE TEMP_CLTV_FATO;
 IF OBJECT_ID('TEMP_CLAIMS', 'U')    IS NOT NULL DROP TABLE TEMP_CLAIMS;
@@ -23,6 +27,7 @@ INTO #STAGE_FILTER
 FROM {DB_ORIGEM}.dbo.Certificado A (NOLOCK)
 INNER JOIN {DB_ORIGEM}.dbo.Parceiro D (NOLOCK) ON A.parceiroid = D.ParceiroId
 WHERE D.ParceiroDescricaoPadronizada = ?
+  AND A.CertificadoDataAssinatura BETWEEN ? AND ?
 OPTION (MAXDOP 1);
 
 CREATE CLUSTERED INDEX IX_SF ON #STAGE_FILTER (CertificadoId, OrigemDadoID);
@@ -99,6 +104,7 @@ LEFT JOIN {DB_ORIGEM}.dbo.Certificado C ON B.CertificadoID = C.CertificadoId AND
 LEFT JOIN {DB_ORIGEM}.dbo.ProdutoAtuarial D ON C.ProdutoAtuarialId = D.ProdutoAtuarialId
 LEFT JOIN {DB_ORIGEM}.dbo.Parceiro E ON C.parceiroid = E.ParceiroId
 WHERE E.ParceiroDescricaoPadronizada = ?
+  AND C.CertificadoDataAssinatura BETWEEN ? AND ?
   AND A.SinistroStatus IN ('LIQUIDADO TOTAL', 'LIQUIDADO PARCIAL')
   AND B.SinistroTipoEventoID = 7
 OPTION (MAXDOP 1);

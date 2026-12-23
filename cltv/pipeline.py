@@ -40,6 +40,8 @@ STAGING_SQL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sq
 LIMITE_ANUAL = CFG.get("limites", {}).get("anual", 15_000_000)
 LIMITE_MENSAL = CFG.get("limites", {}).get("mensal", 60_000_000)
 DEDUP_POR_PRODUTO = set(CFG.get("parceiros_dedup_por_produto", []))
+# Parceiros grandes: staging e processamento um ano de assinatura por vez
+ANO_A_ANO = set(CFG.get("parceiros_ano_a_ano", []))
 TABELA_DIM_PRODUTO = CFG.get("tabela_dim_produto", "TB_DIM_PROD_ATUARIAL")
 
 
@@ -49,18 +51,23 @@ def read_sql(conn_str, query):
 
 
 # --- 1. Staging ----------------------------------------------------------------
-def table_temp(PARCEIRO, max_retries=3, retry_delay=60):
-    script = open(STAGING_SQL, encoding="utf-8").read()
+def _sql_com_bancos(script):
     for marcador, valor in CFG["bancos"].items():
         script = script.replace("{" + marcador + "}", valor)
+    return script
+
+
+def table_temp(PARCEIRO, ini=19000101, fim=99991231, max_retries=3, retry_delay=60):
+    """Staging do parceiro só para assinaturas entre ini e fim (AAAAMMDD)."""
+    script = _sql_com_bancos(open(STAGING_SQL, encoding="utf-8").read())
     for attempt in range(1, max_retries + 1):
         conn = None
         try:
-            print(f"\n[INFO] Staging {PARCEIRO} (tentativa {attempt}/{max_retries})...")
+            print(f"\n[INFO] Staging {PARCEIRO} {ini}-{fim} (tentativa {attempt}/{max_retries})...")
             # autocommit=True: cada INSERT anual faz commit e o log não acumula a carga inteira
             conn = pyodbc.connect(CONN_STR_PYODBC, autocommit=True)
             cursor = conn.cursor()
-            cursor.execute(script, (PARCEIRO, PARCEIRO))
+            cursor.execute(script, (PARCEIRO, int(ini), int(fim), PARCEIRO, int(ini), int(fim)))
             while cursor.nextset():   # consome todos os resultados do lote
                 pass
             print(f"[SUCCESS] Staging concluído para {PARCEIRO}.")
@@ -74,6 +81,38 @@ def table_temp(PARCEIRO, max_retries=3, retry_delay=60):
         finally:
             if conn:
                 conn.close()
+
+
+def limpar_staging():
+    """Apaga as tabelas de staging para liberar espaço no banco de apoio."""
+    conn = pyodbc.connect(CONN_STR_PYODBC, autocommit=True)
+    try:
+        cur = conn.cursor()
+        for t in ("TEMP_CLTV_DIM", "TEMP_CLTV_FATO", "TEMP_CLAIMS"):
+            cur.execute(f"IF OBJECT_ID('{t}', 'U') IS NOT NULL DROP TABLE {t};")
+    finally:
+        conn.close()
+
+
+def janelas_de_staging(PARCEIRO):
+    """Parceiro normal: uma janela com todo o histórico.
+    Parceiro em ANO_A_ANO: uma janela por ano de assinatura, do primeiro ao último."""
+    if PARCEIRO not in ANO_A_ANO:
+        return [(19000101, 99991231)]
+    q = _sql_com_bancos("""
+        SELECT MIN(A.CertificadoDataAssinatura), MAX(A.CertificadoDataAssinatura)
+        FROM {DB_ORIGEM}.dbo.Certificado A (NOLOCK)
+        INNER JOIN {DB_ORIGEM}.dbo.Parceiro D (NOLOCK) ON A.parceiroid = D.ParceiroId
+        WHERE D.ParceiroDescricaoPadronizada = ? AND A.CertificadoDataAssinatura > 19000101""")
+    conn = pyodbc.connect(CONN_STR_PYODBC)
+    try:
+        ini, fim = conn.cursor().execute(q, (PARCEIRO,)).fetchone()
+    finally:
+        conn.close()
+    if ini is None:
+        return []
+    ano_fim = min(int(fim) // 10000, datetime.date.today().year)
+    return [(ano * 10000 + 101, ano * 10000 + 1231) for ano in range(int(ini) // 10000, ano_fim + 1)]
 
 
 def analyze_complexity():
@@ -96,7 +135,7 @@ def analyze_complexity():
     ) x
     """
     row = read_sql(CONN_STR_CX, q).row(0)
-    min_date = str(row[0]) if row[0] else "20150101"
+    min_date = str(row[0]) if row[0] else None
     linhas = int(row[1] or 0)
     if linhas > LIMITE_MENSAL:
         modo = "HIGH"
@@ -131,17 +170,19 @@ def process_chunk(PARCEIRO, ini, fim):
 
 
 # --- 3. Orquestrador ------------------------------------------------------------
-def _periodos(modo, start_dt):
-    hoje = datetime.datetime.now()
+def _periodos(modo, start_dt, fim_janela=99991231):
+    """Lotes de processamento dentro de uma janela de staging."""
+    limite = min(datetime.datetime.now(),
+                 datetime.datetime.strptime(str(min(int(fim_janela), 99991231)), "%Y%m%d"))
     if modo == "LOW":
-        yield "total", start_dt.strftime("%Y%m%d"), "20991231"
+        yield start_dt.strftime("%Y%m%d"), start_dt.strftime("%Y%m%d"), str(fim_janela)
         return
     passo = relativedelta(months=1) if modo == "HIGH" else relativedelta(years=1)
-    fmt = "%Y%m" if modo == "HIGH" else "%Y"
     cur = start_dt.replace(day=1)
-    while cur <= hoje:
+    while cur <= limite:
         nxt = cur + passo
-        yield cur.strftime(fmt), cur.strftime("%Y%m%d"), (nxt - datetime.timedelta(days=1)).strftime("%Y%m%d")
+        fim = min(int((nxt - datetime.timedelta(days=1)).strftime("%Y%m%d")), int(fim_janela))
+        yield cur.strftime("%Y%m%d"), cur.strftime("%Y%m%d"), str(fim)
         cur = nxt
 
 
@@ -160,20 +201,27 @@ def run_smart_batch(PARCEIRO, df_prod):
     temp_folder = os.path.join(os.path.curdir, f"temp_{PARCEIRO}")
     os.makedirs(temp_folder, exist_ok=True)
     try:
-        table_temp(PARCEIRO)
-        modo, min_date = analyze_complexity()
-        start_dt = datetime.datetime.strptime(min_date, "%Y%m%d")
-
-        for tag, s_ini, s_fim in _periodos(modo, start_dt):
-            print(f"  -> Chunk {s_ini} a {s_fim}...", end=" ", flush=True)
-            dg, df_c = process_chunk(PARCEIRO, s_ini, s_fim)   # erro de carga agora interrompe
-            if dg.is_empty():
-                print("VAZIO")
+        janelas = janelas_de_staging(PARCEIRO)
+        if len(janelas) > 1:
+            print(f"[MODE] Ano a ano: {len(janelas)} janelas de staging")
+        for j_ini, j_fim in janelas:
+            table_temp(PARCEIRO, j_ini, j_fim)
+            modo, min_date = analyze_complexity()
+            if min_date is None:
+                print(f"  -> {j_ini}-{j_fim}: sem certificados")
                 continue
-            dg.write_parquet(os.path.join(temp_folder, f"dg_{tag}.parquet"))
-            if not df_c.is_empty():
-                df_c.write_parquet(os.path.join(temp_folder, f"cancels_{tag}.parquet"))
-            print(f"OK ({dg.height} linhas)")
+            start_dt = datetime.datetime.strptime(min_date, "%Y%m%d")
+
+            for tag, s_ini, s_fim in _periodos(modo, start_dt, j_fim):
+                print(f"  -> Chunk {s_ini} a {s_fim}...", end=" ", flush=True)
+                dg, df_c = process_chunk(PARCEIRO, s_ini, s_fim)   # erro de carga interrompe
+                if dg.is_empty():
+                    print("VAZIO")
+                    continue
+                dg.write_parquet(os.path.join(temp_folder, f"dg_{tag}.parquet"))
+                if not df_c.is_empty():
+                    df_c.write_parquet(os.path.join(temp_folder, f"cancels_{tag}.parquet"))
+                print(f"OK ({dg.height} linhas)")
 
         # 4. Consolidação em streaming
         dg_files = os.path.join(temp_folder, "dg_*.parquet")
@@ -192,6 +240,10 @@ def run_smart_batch(PARCEIRO, df_prod):
         print(f"\n[FALHA CRÍTICA] {PARCEIRO}\n{traceback.format_exc()}")
     finally:
         shutil.rmtree(temp_folder, ignore_errors=True)
+        try:
+            limpar_staging()   # libera o banco de apoio para o próximo parceiro
+        except Exception as e:
+            print(f"[WARNING] Não consegui apagar o staging: {e}")
 
 
 if __name__ == "__main__":

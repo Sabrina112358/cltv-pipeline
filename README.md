@@ -30,6 +30,8 @@ As conexões e a pasta de saída também podem vir de variáveis de ambiente:
 - **Carga da FATO por ano de assinatura, com `autocommit`:** o log de transação não acumula a carga inteira. A desvantagem é ter mais idas ao banco.
 - **Expansão só até o evento:** cada certificado gera linhas mensais da assinatura até o maior entre cancelamento, último prêmio e último sinistro. Daí até hoje, as linhas são somadas por grupo (entradas e saídas acumuladas), porque nesses meses tudo é constante. O `dg` fica idêntico ao da expansão completa, com bem menos memória. A desvantagem é a lógica ser menos óbvia, e por isso existe o teste de equivalência.
 - **Lote definido por linhas expandidas estimadas**, e não por linhas da tabela SQL.
+- **Parceiros grandes ano a ano (`parceiros_ano_a_ano` no config):** o staging é refeito para cada ano de assinatura (carrega o ano, processa e passa para o próximo). O espaço ocupado no banco de apoio fica limitado a um ano. A desvantagem é varrer a tabela de certificados uma vez por ano, e regras que cruzam anos (REFIN, último produto do contrato) só enxergam o ano corrente.
+- **Staging apagado ao fim de cada parceiro**, inclusive a `TEMP_CLTV` da versão anterior, se ainda existir.
 
 ## Pontos em aberto
 

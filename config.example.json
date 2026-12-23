@@ -10,7 +10,18 @@
     "DB_ATUARIAL": "<banco atuarial>"
   },
   "tabela_dim_produto": "TB_DIM_PROD_ATUARIAL",
-  "parceiros": ["PARCEIRO_A", "PARCEIRO_B"],
-  "parceiros_dedup_por_produto": ["PARCEIRO_B"],
-  "limites": { "anual": 15000000, "mensal": 60000000 }
+  "parceiros": [
+    "PARCEIRO_A",
+    "PARCEIRO_B"
+  ],
+  "parceiros_dedup_por_produto": [
+    "PARCEIRO_B"
+  ],
+  "parceiros_ano_a_ano": [
+    "PARCEIRO_A"
+  ],
+  "limites": {
+    "anual": 15000000,
+    "mensal": 60000000
+  }
 }
